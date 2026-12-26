@@ -70,6 +70,15 @@ function SerialTunnel(options) {
     return obj;
 }
 
+// Validate a header name against the HTTP token grammar (RFC 7230 token = 1*tchar).
+// Returns true when the (already lowercased) name is a valid HTTP token. Used by the
+// web relay response parser to drop malformed header lines before they reach Express
+// res.setHeader(), which throws ERR_INVALID_HTTP_TOKEN on invalid names.
+function isValidHttpToken(name) {
+    if ((typeof name != 'string') || (name.length == 0)) { return false; }
+    return !/[^!#$%&'*+\-.^_`|~0-9a-z]/.test(name);
+}
+
 // Construct a Web relay object
 module.exports.CreateWebRelaySession = function (parent, db, req, args, domain, userid, nodeid, addr, port, appid, sessionid, expire, mtype) {
     const obj = {};
@@ -435,7 +444,7 @@ module.exports.CreateWebRelay = function (parent, db, args, domain, mtype) {
         }
 
         // Close any pending request
-        if (obj.res) { obj.res.socket.removeListener('end', handleResponseClosure); obj.res.end(); delete obj.res; }
+        if (obj.res) { if (obj.res.socket) { obj.res.socket.removeListener('end', handleResponseClosure); } try { obj.res.end(); } catch (ex) { } delete obj.res; }
         if (obj.ws) { obj.ws.close(); delete obj.ws; }
 
         // Event disconnection
@@ -550,8 +559,11 @@ module.exports.CreateWebRelay = function (parent, db, args, domain, mtype) {
                 for (var i in obj.socketHeader) {
                     if (i != 0) {
                         var x2 = obj.socketHeader[i].indexOf(':');
+                        if (x2 < 1) { continue; } // Skip malformed header lines (no colon, or starting with colon -> empty name)
                         const n = obj.socketHeader[i].substring(0, x2).toLowerCase();
                         const v = obj.socketHeader[i].substring(x2 + 2);
+                        // Validate header name against the HTTP token grammar (RFC 7230). An invalid name would make Node's setHeader throw.
+                        if (!isValidHttpToken(n)) { continue; }
                         if (n == 'set-cookie') { // Since "set-cookie" can be present many times in the header, handle it as an array of values
                             if (obj.socketXHeader[n] == null) { obj.socketXHeader[n] = [v]; } else { obj.socketXHeader[n].push(v); }
                         } else {
@@ -707,7 +719,7 @@ module.exports.CreateWebRelay = function (parent, db, args, domain, mtype) {
             // If there is a header, send it
             if (header != null) {
                 const statusCode = parseInt(header.Directive[1]);
-                if ((!isNaN(statusCode)) && (statusCode > 0) && (statusCode <= 999)) { obj.res.status(statusCode); } // Set the status
+                if ((!isNaN(statusCode)) && (statusCode >= 100) && (statusCode <= 999)) { obj.res.status(statusCode); } // Set the status, Node only accepts 100 to 999 and throws on anything else
                 const blockHeaders = ['Directive', 'sec-websocket-extensions', 'connection', 'transfer-encoding', 'last-modified', 'content-security-policy', 'cache-control']; // We do not forward these headers 
                 for (var i in header) {
                     if (i == 'set-cookie') {
@@ -727,13 +739,13 @@ module.exports.CreateWebRelay = function (parent, db, args, domain, mtype) {
                                     //console.log('clear-cookie', newCookieName);
                                 } else if (((newCookie.secure != true) || (obj.tls != null))) {
                                     parent.webCookies[newCookieName] = newCookie; // Keep this cookie in the session
-                                    if (newCookie.httponly != true) { obj.res.set(i, header[i]); } // if the cookie is not HTTP-only, forward it to the browser. We need to do this to allow JavaScript to read it.
+                                    if (newCookie.httponly != true) { try { obj.res.set(i, header[i]); } catch (ex) { } } // if the cookie is not HTTP-only, forward it to the browser. We need to do this to allow JavaScript to read it.
                                     //console.log('new-cookie', newCookieName, newCookie);
                                 }
                             }
                         }
                     }
-                    else if (blockHeaders.indexOf(i) == -1) { obj.res.set(i.trim(), header[i]); } // Set the headers if not blocked
+                    else if (blockHeaders.indexOf(i) == -1) { try { obj.res.set(i.trim(), header[i]); } catch (ex) { } } // Set the headers if not blocked (ignore invalid header name/value instead of crashing the async listener)
                 }
                 // Dont set any Content-Security-Policy at all because some applications like Node-Red, access external websites from there javascript which would be forbidden by the below CSP
                 //obj.res.set('Content-Security-Policy', "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:;"); // Set an "allow all" policy, see if the can restrict this in the future
@@ -747,8 +759,8 @@ module.exports.CreateWebRelay = function (parent, db, args, domain, mtype) {
             // If we are done, close the response
             if (done == true) {
                 // Close the response
-                obj.res.socket.removeListener('end', handleResponseClosure);
-                obj.res.end();
+                if (obj.res.socket) { obj.res.socket.removeListener('end', handleResponseClosure); }
+                try { obj.res.end(); } catch (ex) { } // The response may already be closed
                 delete obj.res;
 
                 // Event completion
@@ -989,7 +1001,7 @@ module.exports.CreateMstscRelay = function (parent, db, ws, req, args, domain) {
                     } else {
                         // Decode the authentication cookie
                         obj.cookie = parent.parent.decodeCookie(obj.infos.ip, parent.parent.loginCookieEncryptionKey);
-                        if ((obj.cookie == null) || (typeof obj.cookie.nodeid != 'string') || (typeof obj.cookie.userid != 'string')) { obj.close(); return; }
+                        if ((obj.cookie == null) || parent.isDeviceShareGuestCookie(obj.cookie) || (typeof obj.cookie.nodeid != 'string') || (typeof obj.cookie.userid != 'string')) { obj.close(); return; }
                         obj.nodeid = obj.cookie.nodeid;
                         obj.userid = obj.cookie.userid;
                     }
@@ -998,6 +1010,7 @@ module.exports.CreateMstscRelay = function (parent, db, ws, req, args, domain) {
                     parent.GetNodeWithRights(domain, obj.userid, obj.nodeid, function (node, rights, visible) {
                         if (obj.ws == null) return; // obj has been cleaned up, just exit.
                         if ((node == null) || (visible == false) || ((rights & MESHRIGHT_REMOTECONTROL) == 0)) { obj.close(); return; }
+                        if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_NODESKTOP) != 0)) { obj.close(); return; }
                         if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_REMOTEVIEWONLY) != 0)) { obj.viewonly = true; }
                         if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_DESKLIMITEDINPUT) != 0)) { obj.limitedinput = true; }
                         node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
@@ -1118,6 +1131,7 @@ module.exports.CreateMstscRelay = function (parent, db, ws, req, args, domain) {
 module.exports.CreateSshRelay = function (parent, db, ws, req, args, domain) {
     const Net = require('net');
     const WebSocket = require('ws');
+    ws._socket.pause();
     
     // SerialTunnel object is used to embed SSH within another connection.
     function SerialTunnel(options) {
@@ -1416,14 +1430,15 @@ module.exports.CreateSshRelay = function (parent, db, ws, req, args, domain) {
 
     // Decode the authentication cookie
     obj.cookie = parent.parent.decodeCookie(req.query.auth, parent.parent.loginCookieEncryptionKey);
-    if ((obj.cookie == null) || (obj.cookie.userid == null) || (parent.users[obj.cookie.userid] == null)) { obj.ws.send(JSON.stringify({ action: 'sessionerror' })); obj.close(); return; }
+    if ((obj.cookie == null) || parent.isDeviceShareGuestCookie(obj.cookie) || (obj.cookie.userid == null) || (parent.users[obj.cookie.userid] == null)) { obj.ws.send(JSON.stringify({ action: 'sessionerror' })); obj.close(); return; }
     obj.userid = obj.cookie.userid;
 
     // Get the meshid for this device
-    parent.parent.db.Get(obj.cookie.nodeid, function (err, nodes) {
+    parent.GetNodeWithRights(domain, obj.userid, obj.cookie.nodeid, function (node, rights, visible) {
         if (obj.cookie == null) return; // obj has been cleaned up, just exit.
-        if ((err != null) || (nodes == null) || (nodes.length != 1)) { parent.parent.debug('relay', 'SSH: Invalid device'); obj.close(); }
-        const node = parent.common.unEscapeLinksFieldName(nodes[0]); // unEscape node data for rdp/ssh credentials
+        if ((node == null) || (visible == false) || ((rights & MESHRIGHT_REMOTECONTROL) == 0)) { obj.close(); return; }
+        if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_NOTERMINAL) != 0)) { obj.close(); return; }
+        node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
         obj.nodeid = node._id; // Store the NodeID
         obj.meshid = node.meshid; // Store the MeshID
         obj.mtype = node.mtype; // Store the device group type
@@ -1442,9 +1457,11 @@ module.exports.CreateSshRelay = function (parent, db, ws, req, args, domain) {
                 // Re-encode a cookie with a device relay
                 const cookieContent = { userid: obj.cookie.userid, domainid: obj.cookie.domainid, nodeid: mesh.relayid, tcpaddr: node.host, tcpport: obj.cookie.tcpport };
                 obj.xcookie = parent.parent.encodeCookie(cookieContent, parent.parent.loginCookieEncryptionKey);
+                ws._socket.resume();
             });
         } else {
             obj.xcookie = req.query.auth;
+            ws._socket.resume();
         }
     });
 
@@ -1756,11 +1773,11 @@ module.exports.CreateSshTerminalRelay = function (parent, db, ws, req, domain, u
     if ((user == null) || (req.query.nodeid == null)) { obj.close(); return; } // Invalid nodeid
     parent.GetNodeWithRights(domain, user, req.query.nodeid, function (node, rights, visible) {
         if (obj.ws == null) return; // obj has been cleaned up, just exit.
-        node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
 
         // Check permissions
-        if ((rights & 8) == 0) { obj.close(); return; } // No MESHRIGHT_REMOTECONTROL rights
-        if ((rights != 0xFFFFFFFF) && (rights & 0x00000200)) { obj.close(); return; } // MESHRIGHT_NOTERMINAL is set
+        if ((node == null) || (visible == false) || ((rights & MESHRIGHT_REMOTECONTROL) == 0)) { obj.close(); return; }
+        if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_NOTERMINAL) != 0)) { obj.close(); return; }
+        node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
         obj.mtype = node.mtype; // Store the device group type
         obj.nodeid = node._id; // Store the NodeID
         obj.meshid = node.meshid; // Store the MeshID
@@ -2308,11 +2325,11 @@ module.exports.CreateSshFilesRelay = function (parent, db, ws, req, domain, user
     if ((user == null) || (req.query.nodeid == null)) { obj.close(); return; } // Invalid nodeid
     parent.GetNodeWithRights(domain, user, req.query.nodeid, function (node, rights, visible) {
         if (obj.ws == null) return; // obj has been cleaned up, just exit.
-        node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
 
         // Check permissions
-        if ((rights & 8) == 0) { obj.close(); return; } // No MESHRIGHT_REMOTECONTROL rights
-        if ((rights != 0xFFFFFFFF) && (rights & 0x00000200)) { obj.close(); return; } // MESHRIGHT_NOTERMINAL is set
+        if ((node == null) || (visible == false) || ((rights & MESHRIGHT_REMOTECONTROL) == 0)) { obj.close(); return; }
+        if ((rights != MESHRIGHT_ADMIN) && ((rights & MESHRIGHT_NOFILES) != 0)) { obj.close(); return; }
+        node = parent.common.unEscapeLinksFieldName(node); // unEscape node data for rdp/ssh credentials
         obj.mtype = node.mtype; // Store the device group type
         obj.nodeid = node._id; // Store the NodeID
         obj.meshid = node.meshid; // Store the MeshID

@@ -29,7 +29,7 @@ function render(options) {
 function makeStubs(dir, extra) {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
-    const put = (name, body) => { fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body); fs.chmodSync(path.join(bin, name), 0o755); };
+    const put = (name, body) => { fs.rmSync(path.join(bin, name), { force: true }); fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body); fs.chmodSync(path.join(bin, name), 0o755); };
     for (const util of ['id', 'uname', 'getconf', 'mktemp', 'chmod', 'rm', 'cat', 'mkdir']) { const real = which(util); if (real) { fs.symlinkSync(real, path.join(bin, util)); } }
     put('sudo', 'exec "$@"\n');
     for (const name in (extra || {})) { put(name, extra[name]); }
@@ -227,5 +227,25 @@ for (const tool of ['curl', 'wget']) {
             assert.strictEqual(r.installed, '', 'nothing may be installed over an unverified connection');
             assert.strictEqual(s.hits.length, 0, 'the server must not even have been reached');
         } finally { s.server.close(); t.cleanup(); }
+    });
+}
+
+// Alpine and other musl systems cannot run the glibc agent: they need the musl builds (ids 36 and 41), as
+// meshinstall-linux.sh picks them. ldd is asked, a glibc system can have the musl loader installed as well.
+for (const [cpu, ldd, id] of [['x86_64', 'musl libc (x86_64)', 36], ['x86_64', 'ldd (GNU libc) 2.39', 6], ['aarch64', 'musl libc (aarch64)', 41], ['aarch64', 'ldd (GNU libc) 2.39', 26]]) {
+    test('one-line install on ' + cpu + ' with "' + ldd + '" downloads agent id ' + id, () => {
+        const t = scratch();
+        try {
+            const bin = makeStubs(t.dir, {
+                curl: clientStub('curl', 60),
+                uname: 'if [ "$1" = -s ]; then echo Linux; else echo ' + cpu + '; fi\n',
+                getconf: 'echo 64\n',
+                ldd: 'echo "' + ldd + '" >&2\n'
+            });
+            fs.symlinkSync(which('grep'), path.join(bin, 'grep'));
+            const r = runScript('sh', render(baseOptions), t.dir, bin);
+            assert.strictEqual(r.code, 0, r.out);
+            assert.strictEqual(r.calls[r.calls.length - 1].split(' ').pop(), 'https://example.test/meshagents?id=' + id);
+        } finally { t.cleanup(); }
     });
 }

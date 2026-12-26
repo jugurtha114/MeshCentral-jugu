@@ -89,10 +89,13 @@ main() {
   os=$(uname -s)
   cpu=$(uname -m)
   bits=$(getconf LONG_BIT 2>/dev/null)
+  # musl systems (Alpine) cannot run the glibc builds. Ask ldd, glibc systems can have the musl loader too.
+  libc=glibc
+  if [ "$os" = Linux ] && ldd --version 2>&1 | grep -q musl; then libc=musl; fi
   case "$os/$cpu" in
-    Linux/x86_64|Linux/amd64) if [ "$bits" = 32 ]; then id=5; else id=6; fi ;;
+    Linux/x86_64|Linux/amd64) if [ "$bits" = 32 ]; then id=5; elif [ "$libc" = musl ]; then id=36; else id=6; fi ;;
     Linux/i[3-6]86|Linux/x86) id=5 ;;
-    Linux/aarch64|Linux/arm64) if [ "$bits" = 32 ]; then id=25; else id=26; fi ;;
+    Linux/aarch64|Linux/arm64) if [ "$bits" = 32 ]; then id=25; elif [ "$libc" = musl ]; then id=41; else id=26; fi ;;
     Linux/armv6l|Linux/armv7l) id=25 ;;
     Linux/riscv64) id=45 ;;
     OpenBSD/amd64) id=37 ;;
